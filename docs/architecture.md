@@ -1,0 +1,38 @@
+# Capture and delivery
+
+A single asyncio process owns the Discord adapter, validation, SQLite state and publisher. The only interface to Core is the event stream. The demo bypasses authentication and uses the same projection and delivery code.
+
+## Source and field selection
+
+`DiscordCollector` requests guild, guild-message and message-content intents. It checks the guild/channel pair before fetching or capturing. Configured author IDs can only narrow that pair. DMs are excluded. The host must verify [privileged intent access](https://docs.discord.com/developers/events/gateway#privileged-intents) and [channel permissions](https://docs.discord.com/developers/resources/message#get-channel-messages) before use. Empty text can be genuine, so a redacted source cannot be detected reliably from content alone.
+
+| V1 data | Source or rule |
+| --- | --- |
+| Identity | Literal `discord`, stringified guild ID, channel ID and original message ID. Optional channel name and configured alias. Each observation receives a UUIDv4. |
+| Times | Aware `created_at`, `edited_at` and embed timestamps converted to UTC, up to microseconds. discord.py derives creation time from the Discord snowflake at millisecond precision. `ingested_at` records observation. |
+| Snapshot | Verbatim `content`, including whitespace and empty strings. Author ID, name, display name, discriminator and bot flag. Presence of `webhook_id` sets the webhook flag. |
+| Embeds | Ordered list of type, title, description, author label and available ID/discriminator/bot flag, ordered fields including repeated names and inline flags, footer text, color value and timestamp. |
+| Attachments | ID, filename, size, content type, dimensions, description and spoiler status. No media, URLs or download calls. |
+| Mentions | IDs from `mentions`, `raw_role_mentions` and `raw_channel_mentions`. Discord combines broadcast notifications. Split literal `@here` and `@everyone` only when `mention_everyone` is set. Literal markup may include escaped text or code, so this cannot prove individual notifications. |
+| Reference | Forward type, reply message type or generic reference plus target IDs. Never traverse the resolved message. A reference without a message ID is unrepresentable and withheld. |
+| Deletion | Raw single and bulk events produce one tombstone per message. Include the channel name when the channel or cached message provides it. Omit unavailable deletion time. With an author filter, an uncached deletion is withheld and counted as a gap. |
+
+Raw edits trigger an in-scope fetch. Require the same message, guild and channel, a full snapshot and a source edit time. Compare the patch timestamp when present. A fetch failure, missing edit time or conflicting timestamp records a gap. If the patch lacks a timestamp or a disconnect occurs during the fetch, send the fetched revision as historical. History with an edit time emits only the edit. No cached merge, invented create or synthetic deletion.
+
+The serializer selects scalars explicitly. Strict UTF-8 JSON, a 256 KiB cap, duplicate-key detection, the supplied draft 2020-12 schema, valid calendar times and edit ordering are enforced. The guard rejects recognizable credential patterns, Discord attachment links and supplied protected values across text fields. It cannot recognize arbitrary sensitive text. No content rewriting, link following, command processing or attachment downloads occur.
+
+## Identity, recovery and delivery
+
+- Gateway callbacks between ready or resumed and disconnect use live delivery. During startup and resume catch-up, gateway callbacks use historical delivery and leave scan cursors untouched. Raw edits record the route before awaiting the fetch. A ready or resumed history scan also uses historical delivery. See [Discord gateway resuming](https://docs.discord.com/developers/events/gateway#resuming). A simulation uses replay. `Connector.playback` preserves original bytes, even those declaring live delivery, and forces the playback route. Message properties never select a stream.
+- Each independently observed snapshot or tombstone gets a fresh event ID. The source tuple plus event kind and, for edits, UTC edit time identify a revision. Duplicate observations across gateway and history may have different IDs. Core owns revision comparison. Redelivery always preserves serialized bytes, the application ID and observation time. Live observations pending at restart, disconnect or an unconfirmed append move to playback. They retain the original JSON delivery label.
+- History starts strictly after the greater of the configured initial ID and the per-guild/channel cursor, oldest first, without the default page limit. SQLite commits each accepted event and cursor together. A deliberately filtered author advances the scan without storing content. Invalid records stop that channel's scan. Only the ordered REST scan advances its cursor. Gateway events and manual playback leave it untouched. Overlap trades extra deliveries for fewer skipped messages.
+- History is a scan of surviving messages by creation ID. It cannot recover offline deletions, intermediate edits or edits to messages behind the cursor. A failure before local commit may lose a callback. Repeated source gaps require review. Changes to membership, channel names or aliases can also produce different metadata at a previously seen revision.
+- The outbox holds the validated payload, selected stream and live/playback flag. A single FIFO writer validates again, checks the route and calls `Publisher.publish(stream, payload)`. Redis sends `XADD <stream> * payload <bytes>`. Only a positive acknowledgement removes the row. A crash or lost response after append can duplicate the entry. Neither Redis offsets nor consumer state enter the event.
+- Default flush retries twice after 250 and 500 ms. Exhaustion raises `PublicationFailed` with the head retained. The worker waits ten seconds before another cycle. A bad row, changed route or worker storage error stops delivery for review. A blocked head stalls both routes. Capture can still accumulate rows. Monitor space and backlog. SQLite uses synchronous local operations, so benchmark disk latency and backlog before connected use.
+- `Connector.health` exposes connection state, source gaps, published count, failed attempts and delivery blockage. `Outbox.pending` exposes depth. Logs contain fixed messages and retry counts. Configure the host to suppress provider debug logs and raw exception reporting.
+
+## Isolation and retention
+
+Use separate OS identities or containers with no shared state, credentials or Core database access. The authorized launcher reads the bot token from the connector identity's private runtime file and uses it for Discord authentication and payload rejection. The offline demo does not load that file. Use a private encrypted volume, a connector-only directory (0700) and database (0600). The connector retains pending plaintext until acknowledgement and persists channel cursors. SQLite secure deletion is enabled. It cannot guarantee erasure of backups or filesystem snapshots. Operators own Redis durability, capacity, eviction settings and approved retention. The connector does not trim the stream, archive acknowledged messages or copy invalid entries into quarantine. The normal offline demo uses memory only.
+
+Run one writer per outbox. Keep state tied to the approved endpoints and scope. Drain or review pending entries before changing streams, account permissions or source configuration. Review cursors before widening an author filter. Never share the file with Core. Downstream access is limited to separately provisioned stream permissions.
